@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Monitor a static web page and alert when its content changes."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Iterable
+from urllib.parse import urljoin, urlparse
+
+import requests
+
+DEFAULT_URL = "http://3.126.91.15/alik-test/"
+DEFAULT_STATE_FILE = Path(__file__).resolve().parent / "state.json"
+REQUEST_TIMEOUT = 30
+USER_AGENT = "alik-page-monitor/1.0 (+https://github.com/cisco-gve/setup)"
+
+
+class AssetLinkParser(HTMLParser):
+    """Collect same-origin stylesheet and script URLs from HTML."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self.assets: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in {"link", "script"}:
+            return
+
+        attr_map = {name: value for name, value in attrs if value}
+        href = attr_map.get("href") or attr_map.get("src")
+        if not href:
+            return
+
+        if tag == "link" and attr_map.get("rel", "").lower() != "stylesheet":
+            return
+
+        absolute = urljoin(self.base_url, href)
+        if _is_same_origin(self.base_url, absolute):
+            self.assets.append(absolute)
+
+
+@dataclass
+class ResourceSnapshot:
+    url: str
+    status_code: int
+    sha256: str
+    size_bytes: int
+
+
+@dataclass
+class PageSnapshot:
+    checked_at: str
+    page_url: str
+    resources: list[ResourceSnapshot]
+
+    @property
+    def combined_hash(self) -> str:
+        digest = hashlib.sha256()
+        for resource in sorted(self.resources, key=lambda item: item.url):
+            digest.update(resource.url.encode("utf-8"))
+            digest.update(resource.sha256.encode("utf-8"))
+        return digest.hexdigest()
+
+
+def _is_same_origin(base_url: str, candidate_url: str) -> bool:
+    base = urlparse(base_url)
+    candidate = urlparse(candidate_url)
+    return base.scheme == candidate.scheme and base.netloc == candidate.netloc
+
+
+def _normalize_url(url: str) -> str:
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    if not path.endswith("/") and "." not in Path(path).name:
+        path = f"{path}/"
+    return parsed._replace(path=path, fragment="").geturl()
+
+
+def _fetch_resource(session: requests.Session, url: str) -> ResourceSnapshot:
+    response = session.get(url, timeout=REQUEST_TIMEOUT)
+    content = response.content
+    return ResourceSnapshot(
+        url=url,
+        status_code=response.status_code,
+        sha256=hashlib.sha256(content).hexdigest(),
+        size_bytes=len(content),
+    )
+
+
+def collect_snapshot(session: requests.Session, page_url: str) -> PageSnapshot:
+    page_url = _normalize_url(page_url)
+    page = _fetch_resource(session, page_url)
+
+    parser = AssetLinkParser(page_url)
+    html_response = session.get(page_url, timeout=REQUEST_TIMEOUT)
+    parser.feed(html_response.text)
+
+    asset_urls = sorted(set(parser.assets))
+    resources = [page]
+    for asset_url in asset_urls:
+        if asset_url == page_url:
+            continue
+        resources.append(_fetch_resource(session, asset_url))
+
+    return PageSnapshot(
+        checked_at=datetime.now(timezone.utc).isoformat(),
+        page_url=page_url,
+        resources=resources,
+    )
+
+
+def load_state(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(path: Path, snapshot: PageSnapshot) -> None:
+    payload = {
+        "checked_at": snapshot.checked_at,
+        "page_url": snapshot.page_url,
+        "combined_hash": snapshot.combined_hash,
+        "resources": [asdict(resource) for resource in snapshot.resources],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _resource_changes(previous: dict, current: PageSnapshot) -> list[str]:
+    previous_by_url = {item["url"]: item for item in previous.get("resources", [])}
+    changes: list[str] = []
+
+    for resource in current.resources:
+        old = previous_by_url.get(resource.url)
+        if old is None:
+            changes.append(f"added: {resource.url} ({resource.size_bytes} bytes)")
+        elif old.get("sha256") != resource.sha256:
+            old_size = old.get("size_bytes", "?")
+            changes.append(
+                f"changed: {resource.url} "
+                f"({old_size} -> {resource.size_bytes} bytes)"
+            )
+
+    current_urls = {resource.url for resource in current.resources}
+    for url, old in previous_by_url.items():
+        if url not in current_urls:
+            changes.append(f"removed: {url}")
+
+    return changes
+
+
+def build_change_message(previous: dict, current: PageSnapshot) -> str:
+    changes = _resource_changes(previous, current)
+    lines = [
+        "Page change detected",
+        f"URL: {current.page_url}",
+        f"Checked at: {current.checked_at}",
+        f"Previous hash: {previous.get('combined_hash', 'unknown')}",
+        f"Current hash: {current.combined_hash}",
+        "",
+        "Changed resources:",
+    ]
+    lines.extend(f"- {change}" for change in changes)
+    return "\n".join(lines)
+
+
+def notify_webhook(webhook_url: str, message: str, page_url: str) -> None:
+    payload = {
+        "text": message,
+        "content": message,
+        "page_url": page_url,
+        "source": "alik-page-monitor",
+    }
+    response = requests.post(webhook_url, json=payload, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+
+
+def notify_ntfy(topic: str, message: str, title: str) -> None:
+    server = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
+    headers = {"Title": title[:250], "Priority": "high", "Tags": "warning,rotating_light"}
+    response = requests.post(
+        f"{server}/{topic}",
+        data=message.encode("utf-8"),
+        headers=headers,
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+
+
+def notify_github_issue(repo: str, title: str, body: str, token: str) -> None:
+    api_url = f"https://api.github.com/repos/{repo}/issues"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    response = requests.post(
+        api_url,
+        headers=headers,
+        json={"title": title, "body": body, "labels": ["page-monitor", "alert"]},
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+
+
+def send_notifications(message: str, page_url: str) -> list[str]:
+    sent: list[str] = []
+
+    webhook_url = os.environ.get("WEBHOOK_URL", "").strip()
+    if webhook_url:
+        notify_webhook(webhook_url, message, page_url)
+        sent.append("webhook")
+
+    ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if ntfy_topic:
+        notify_ntfy(ntfy_topic, message, "Alik test page changed")
+        sent.append("ntfy")
+
+    github_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if github_repo and github_token:
+        notify_github_issue(
+            github_repo,
+            f"Page change detected: {page_url}",
+            message,
+            github_token,
+        )
+        sent.append("github_issue")
+
+    return sent
+
+
+def run(page_url: str, state_file: Path, initialize: bool) -> int:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+
+    snapshot = collect_snapshot(session, page_url)
+    previous = load_state(state_file)
+
+    if previous is None:
+        save_state(state_file, snapshot)
+        print(f"Initialized baseline for {page_url}")
+        print(f"Combined hash: {snapshot.combined_hash}")
+        print(f"Tracked resources: {len(snapshot.resources)}")
+        return 0
+
+    if snapshot.combined_hash == previous.get("combined_hash"):
+        print(f"No changes detected for {page_url}")
+        print(f"Combined hash: {snapshot.combined_hash}")
+        return 0
+
+    message = build_change_message(previous, snapshot)
+    print(message)
+
+    sent = send_notifications(message, page_url)
+    if sent:
+        print(f"Notifications sent via: {', '.join(sent)}")
+    else:
+        print(
+            "WARNING: Change detected but no notification channel configured. "
+            "Set WEBHOOK_URL, NTFY_TOPIC, or run in GitHub Actions with GITHUB_TOKEN.",
+            file=sys.stderr,
+        )
+
+    if initialize or os.environ.get("AUTO_UPDATE_BASELINE", "true").lower() == "true":
+        save_state(state_file, snapshot)
+        print("Baseline updated.")
+
+    return 2
+
+
+def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("MONITOR_URL", DEFAULT_URL),
+        help="Page URL to monitor",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=Path(os.environ.get("STATE_FILE", DEFAULT_STATE_FILE)),
+        help="JSON file used to store the last known page snapshot",
+    )
+    parser.add_argument(
+        "--init-only",
+        action="store_true",
+        help="Only initialize the baseline without sending notifications",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    args = parse_args(argv)
+    return run(args.url, args.state_file, initialize=args.init_only)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,56 @@
+name: Alik Page Monitor
+
+on:
+  schedule:
+    # Every 30 minutes
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    env:
+      MONITOR_URL: http://3.126.91.15/alik-test/
+      STATE_FILE: alik-monitor/state.json
+      AUTO_UPDATE_BASELINE: "true"
+      WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r alik-monitor/requirements.txt
+
+      - name: Run page monitor
+        run: |
+          set +e
+          python alik-monitor/monitor.py
+          exit_code=$?
+          if [ "$exit_code" -eq 2 ]; then
+            echo "Change detected and notifications sent."
+            exit 0
+          fi
+          exit "$exit_code"
+
+      - name: Commit updated baseline
+        run: |
+          if git diff --quiet alik-monitor/state.json; then
+            echo "No baseline changes to commit."
+          else
+            git config user.name "alik-page-monitor"
+            git config user.email "alik-page-monitor@users.noreply.github.com"
+            git add alik-monitor/state.json
+            git commit -m "chore(monitor): update alik-test page baseline"
+            git push
+          fi
