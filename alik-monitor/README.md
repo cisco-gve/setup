@@ -9,6 +9,7 @@ The monitor fetches:
 - The main HTML page
 - Same-origin CSS and JavaScript files linked from that page
 - Same-origin images referenced in `<img>` tags (e.g. `images/owner.png`)
+- Same-origin API endpoints loaded via `fetch()` in JavaScript (e.g. `api/content.php` for prices and services)
 
 It stores a SHA-256 fingerprint of all tracked resources. When any resource changes, you receive an alert.
 
