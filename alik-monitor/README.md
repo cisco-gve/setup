@@ -7,7 +7,8 @@ A lightweight cloud agent that watches the static page at [http://3.126.91.15/al
 The monitor fetches:
 
 - The main HTML page
-- Same-origin CSS and JavaScript files linked from that page (`css/styles.css`, `js/content.js`, etc.)
+- Same-origin CSS and JavaScript files linked from that page
+- Same-origin images referenced in `<img>` tags (e.g. `images/owner.png`)
 
 It stores a SHA-256 fingerprint of all tracked resources. When any resource changes, you receive an alert.
 

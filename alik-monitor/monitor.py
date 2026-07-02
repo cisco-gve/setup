@@ -25,7 +25,7 @@ USER_AGENT = "alik-page-monitor/1.0 (+https://github.com/cisco-gve/setup)"
 
 
 class AssetLinkParser(HTMLParser):
-    """Collect same-origin stylesheet and script URLs from HTML."""
+    """Collect same-origin assets linked from HTML."""
 
     def __init__(self, base_url: str) -> None:
         super().__init__()
@@ -33,7 +33,7 @@ class AssetLinkParser(HTMLParser):
         self.assets: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag not in {"link", "script"}:
+        if tag not in {"link", "script", "img"}:
             return
 
         attr_map = {name: value for name, value in attrs if value}
@@ -87,7 +87,11 @@ def _normalize_url(url: str) -> str:
 
 
 def _fetch_resource(session: requests.Session, url: str) -> ResourceSnapshot:
-    response = session.get(url, timeout=REQUEST_TIMEOUT)
+    response = session.get(
+        url,
+        timeout=REQUEST_TIMEOUT,
+        headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+    )
     content = response.content
     return ResourceSnapshot(
         url=url,
@@ -99,11 +103,22 @@ def _fetch_resource(session: requests.Session, url: str) -> ResourceSnapshot:
 
 def collect_snapshot(session: requests.Session, page_url: str) -> PageSnapshot:
     page_url = _normalize_url(page_url)
-    page = _fetch_resource(session, page_url)
+    page_response = session.get(
+        page_url,
+        timeout=REQUEST_TIMEOUT,
+        headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+    )
+    page_response.raise_for_status()
+    page_content = page_response.content
+    page = ResourceSnapshot(
+        url=page_url,
+        status_code=page_response.status_code,
+        sha256=hashlib.sha256(page_content).hexdigest(),
+        size_bytes=len(page_content),
+    )
 
     parser = AssetLinkParser(page_url)
-    html_response = session.get(page_url, timeout=REQUEST_TIMEOUT)
-    parser.feed(html_response.text)
+    parser.feed(page_response.text)
 
     asset_urls = sorted(set(parser.assets))
     resources = [page]
@@ -215,27 +230,40 @@ def notify_github_issue(repo: str, title: str, body: str, token: str) -> None:
 
 def send_notifications(message: str, page_url: str) -> list[str]:
     sent: list[str] = []
+    errors: list[str] = []
 
     webhook_url = os.environ.get("WEBHOOK_URL", "").strip()
     if webhook_url:
-        notify_webhook(webhook_url, message, page_url)
-        sent.append("webhook")
+        try:
+            notify_webhook(webhook_url, message, page_url)
+            sent.append("webhook")
+        except requests.RequestException as exc:
+            errors.append(f"webhook failed: {exc}")
 
     ntfy_topic = os.environ.get("NTFY_TOPIC", "").strip()
     if ntfy_topic:
-        notify_ntfy(ntfy_topic, message, "Alik test page changed")
-        sent.append("ntfy")
+        try:
+            notify_ntfy(ntfy_topic, message, "Alik test page changed")
+            sent.append("ntfy")
+        except requests.RequestException as exc:
+            errors.append(f"ntfy failed: {exc}")
 
     github_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     if github_repo and github_token:
-        notify_github_issue(
-            github_repo,
-            f"Page change detected: {page_url}",
-            message,
-            github_token,
-        )
-        sent.append("github_issue")
+        try:
+            notify_github_issue(
+                github_repo,
+                f"Page change detected: {page_url}",
+                message,
+                github_token,
+            )
+            sent.append("github_issue")
+        except requests.RequestException as exc:
+            errors.append(f"github_issue failed: {exc}")
+
+    for error in errors:
+        print(f"WARNING: {error}", file=sys.stderr)
 
     return sent
 
@@ -246,6 +274,13 @@ def run(page_url: str, state_file: Path, initialize: bool) -> int:
 
     snapshot = collect_snapshot(session, page_url)
     previous = load_state(state_file)
+
+    if initialize:
+        save_state(state_file, snapshot)
+        print(f"Initialized baseline for {page_url}")
+        print(f"Combined hash: {snapshot.combined_hash}")
+        print(f"Tracked resources: {len(snapshot.resources)}")
+        return 0
 
     if previous is None:
         save_state(state_file, snapshot)
