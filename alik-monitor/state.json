@@ -1,0 +1,31 @@
+{
+  "checked_at": "2026-07-02T14:35:56.705267+00:00",
+  "combined_hash": "4aa2faeb5017e7d747a8e0a881853fe6752882230326fc30cd81073a68bd47ea",
+  "page_url": "http://3.126.91.15/alik-test/",
+  "resources": [
+    {
+      "sha256": "c0ff07ef1ee1058aef562213c851ab710fa5681d7aa72d4460639d320fcd829e",
+      "size_bytes": 13429,
+      "status_code": 200,
+      "url": "http://3.126.91.15/alik-test/"
+    },
+    {
+      "sha256": "01dbbcc67581de4789a4cf546f919fca1f15856e544e63932d3657417359e254",
+      "size_bytes": 12254,
+      "status_code": 200,
+      "url": "http://3.126.91.15/alik-test/css/styles.css"
+    },
+    {
+      "sha256": "e442f35cfff790dc43d7cdbeac7e844b747c0f6c11515ec7e6b27c57440f6edd",
+      "size_bytes": 3467,
+      "status_code": 200,
+      "url": "http://3.126.91.15/alik-test/js/content.js"
+    },
+    {
+      "sha256": "2a204e6e4e7aee7efa07d9135b53d4f79f4d4c8c1a6265a9cdc087ba5c3e59b7",
+      "size_bytes": 1785,
+      "status_code": 200,
+      "url": "http://3.126.91.15/alik-test/js/main.js"
+    }
+  ]
+}
