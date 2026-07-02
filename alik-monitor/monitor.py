@@ -22,6 +22,7 @@ DEFAULT_URL = "http://3.126.91.15/alik-test/"
 DEFAULT_STATE_FILE = Path(__file__).resolve().parent / "state.json"
 REQUEST_TIMEOUT = 30
 USER_AGENT = "alik-page-monitor/1.0 (+https://github.com/cisco-gve/setup)"
+FETCH_URL_RE = re.compile(r"""fetch\s*\(\s*['"]([^'"]+)['"]""")
 
 
 class AssetLinkParser(HTMLParser):
@@ -86,19 +87,45 @@ def _normalize_url(url: str) -> str:
     return parsed._replace(path=path, fragment="").geturl()
 
 
-def _fetch_resource(session: requests.Session, url: str) -> ResourceSnapshot:
+def _discover_fetch_urls(page_url: str, *sources: str) -> list[str]:
+    discovered: list[str] = []
+    for source in sources:
+        for match in FETCH_URL_RE.finditer(source):
+            absolute = urljoin(page_url, match.group(1))
+            if _is_same_origin(page_url, absolute):
+                discovered.append(absolute)
+    return discovered
+
+
+def _extra_monitor_urls(page_url: str) -> list[str]:
+    raw = os.environ.get("MONITOR_EXTRA_URLS", "").strip()
+    if not raw:
+        return []
+    urls: list[str] = []
+    for item in raw.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        absolute = urljoin(page_url, candidate)
+        if _is_same_origin(page_url, absolute):
+            urls.append(absolute)
+    return urls
+
+
+def _fetch_resource(session: requests.Session, url: str) -> tuple[ResourceSnapshot, bytes]:
     response = session.get(
         url,
         timeout=REQUEST_TIMEOUT,
         headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
     )
     content = response.content
-    return ResourceSnapshot(
+    snapshot = ResourceSnapshot(
         url=url,
         status_code=response.status_code,
         sha256=hashlib.sha256(content).hexdigest(),
         size_bytes=len(content),
     )
+    return snapshot, content
 
 
 def collect_snapshot(session: requests.Session, page_url: str) -> PageSnapshot:
@@ -121,16 +148,30 @@ def collect_snapshot(session: requests.Session, page_url: str) -> PageSnapshot:
     parser.feed(page_response.text)
 
     asset_urls = sorted(set(parser.assets))
-    resources = [page]
+    resources_by_url: dict[str, ResourceSnapshot] = {page_url: page}
+    js_sources: list[str] = []
+
     for asset_url in asset_urls:
         if asset_url == page_url:
             continue
-        resources.append(_fetch_resource(session, asset_url))
+        resource, content = _fetch_resource(session, asset_url)
+        resources_by_url[asset_url] = resource
+        if asset_url.endswith(".js"):
+            js_sources.append(content.decode("utf-8", errors="replace"))
+
+    discovered_urls = _discover_fetch_urls(page_url, page_response.text, *js_sources)
+    discovered_urls.extend(_extra_monitor_urls(page_url))
+
+    for api_url in sorted(set(discovered_urls)):
+        if api_url in resources_by_url:
+            continue
+        resource, _content = _fetch_resource(session, api_url)
+        resources_by_url[api_url] = resource
 
     return PageSnapshot(
         checked_at=datetime.now(timezone.utc).isoformat(),
         page_url=page_url,
-        resources=resources,
+        resources=sorted(resources_by_url.values(), key=lambda item: item.url),
     )
 
 

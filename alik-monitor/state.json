@@ -1,6 +1,6 @@
 {
-  "checked_at": "2026-07-02T18:54:46.232458+00:00",
-  "combined_hash": "96a1624469306e657efd5e70dc1af9cb1bc0faf3bcb45ba3d2c8527da30b3dcd",
+  "checked_at": "2026-07-02T18:56:31.353127+00:00",
+  "combined_hash": "52a017cc6be811cc3ca940b9f426945e307a66887f5f5db90be97136c249c489",
   "page_url": "http://3.126.91.15/alik-test/",
   "resources": [
     {
@@ -8,6 +8,12 @@
       "size_bytes": 13429,
       "status_code": 200,
       "url": "http://3.126.91.15/alik-test/"
+    },
+    {
+      "sha256": "86148b59f080229d2da7ba220559ed944b21e6249218907b31126a6c572c647b",
+      "size_bytes": 11287,
+      "status_code": 200,
+      "url": "http://3.126.91.15/alik-test/api/content.php"
     },
     {
       "sha256": "01dbbcc67581de4789a4cf546f919fca1f15856e544e63932d3657417359e254",
