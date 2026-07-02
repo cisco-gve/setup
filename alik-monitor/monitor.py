@@ -11,9 +11,10 @@ import re
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from difflib import unified_diff
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -23,6 +24,9 @@ DEFAULT_STATE_FILE = Path(__file__).resolve().parent / "state.json"
 REQUEST_TIMEOUT = 30
 USER_AGENT = "alik-page-monitor/1.0 (+https://github.com/cisco-gve/setup)"
 FETCH_URL_RE = re.compile(r"""fetch\s*\(\s*['"]([^'"]+)['"]""")
+TEXT_EXTENSIONS = {".html", ".htm", ".css", ".js", ".json", ".php", ".txt", ".xml"}
+MAX_STORED_BODY_BYTES = 500_000
+MAX_TEXT_DIFF_LINES = 20
 
 
 class AssetLinkParser(HTMLParser):
@@ -56,6 +60,7 @@ class ResourceSnapshot:
     status_code: int
     sha256: str
     size_bytes: int
+    body: str | None = None
 
 
 @dataclass
@@ -112,6 +117,172 @@ def _extra_monitor_urls(page_url: str) -> list[str]:
     return urls
 
 
+def _should_store_body(url: str, content: bytes) -> bool:
+    if len(content) > MAX_STORED_BODY_BYTES:
+        return False
+    path = urlparse(url).path.lower()
+    if any(path.endswith(ext) for ext in TEXT_EXTENSIONS):
+        return True
+    if "/api/" in path:
+        return True
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return b"\x00" not in content[:1024]
+
+
+def _decode_body(content: bytes) -> str:
+    return content.decode("utf-8")
+
+
+def _format_field_change(label: str, before: Any, after: Any) -> str:
+    return f"  {label}: {before!s} -> {after!s}"
+
+
+def _diff_mapping_items(
+    label: str,
+    old_items: dict[str, dict[str, Any]],
+    new_items: dict[str, dict[str, Any]],
+    fields: list[str],
+) -> list[str]:
+    lines: list[str] = []
+    for key in sorted(set(old_items) | set(new_items)):
+        old_item = old_items.get(key)
+        new_item = new_items.get(key)
+        if old_item is None and new_item is not None:
+            summary = ", ".join(f"{f}={new_item.get(f)!r}" for f in fields if new_item.get(f))
+            lines.append(f"+ {label}: {key}")
+            if summary:
+                lines.append(f"    {summary}")
+            continue
+        if new_item is None and old_item is not None:
+            lines.append(f"- {label}: {key} (removed)")
+            continue
+        if old_item is None or new_item is None:
+            continue
+        field_changes = [
+            _format_field_change(field, old_item.get(field), new_item.get(field))
+            for field in fields
+            if old_item.get(field) != new_item.get(field)
+        ]
+        if field_changes:
+            lines.append(f"* {label}: {key}")
+            lines.extend(field_changes)
+    return lines
+
+
+def _index_service_cards(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for category in data.get("serviceCategories", []):
+        category_label = category.get("label", category.get("id", "Unknown"))
+        for card in category.get("cards", []):
+            key = f"{category_label} / {card.get('title', 'Untitled')}"
+            indexed[key] = card
+    return indexed
+
+
+def _index_price_items(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for section in data.get("priceSections", []):
+        section_title = section.get("title", "Prices")
+        for item in section.get("items", []):
+            key = f"{section_title} / {item.get('name', 'Untitled')}"
+            indexed[key] = item
+    return indexed
+
+
+def _index_blog_posts(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    indexed: dict[str, dict[str, Any]] = {}
+    for post in data.get("blogPosts", []):
+        key = post.get("title", "Untitled")
+        indexed[key] = post
+    return indexed
+
+
+def diff_content_api(old_body: str, new_body: str) -> list[str]:
+    try:
+        old_data = json.loads(old_body)
+        new_data = json.loads(new_body)
+    except json.JSONDecodeError:
+        return ["  (could not parse API JSON for detailed diff)"]
+
+    lines: list[str] = []
+    lines.extend(
+        _diff_mapping_items(
+            "Service",
+            _index_service_cards(old_data),
+            _index_service_cards(new_data),
+            ["title", "price", "priceSuffix", "description", "tag"],
+        )
+    )
+    lines.extend(
+        _diff_mapping_items(
+            "Price row",
+            _index_price_items(old_data),
+            _index_price_items(new_data),
+            ["name", "price"],
+        )
+    )
+    lines.extend(
+        _diff_mapping_items(
+            "Blog post",
+            _index_blog_posts(old_data),
+            _index_blog_posts(new_data),
+            ["title", "excerpt"],
+        )
+    )
+    return lines
+
+
+def diff_text_body(old_body: str, new_body: str, url: str) -> list[str]:
+    old_lines = old_body.splitlines()
+    new_lines = new_body.splitlines()
+    diff_lines = list(
+        unified_diff(old_lines, new_lines, fromfile="before", tofile="after", lineterm="")
+    )
+    if not diff_lines:
+        return ["  (content hash changed but no line differences found)"]
+    trimmed = diff_lines[:MAX_TEXT_DIFF_LINES]
+    if len(diff_lines) > MAX_TEXT_DIFF_LINES:
+        trimmed.append(f"  ... {len(diff_lines) - MAX_TEXT_DIFF_LINES} more diff lines")
+    return [f"  {line}" for line in trimmed]
+
+
+def diff_resource(url: str, old_entry: dict | None, new_resource: ResourceSnapshot) -> list[str]:
+    if old_entry is None:
+        return [f"added: {url} ({new_resource.size_bytes} bytes)"]
+
+    if old_entry.get("sha256") == new_resource.sha256:
+        return []
+
+    old_body = old_entry.get("body")
+    new_body = new_resource.body
+    header = f"changed: {url}"
+
+    if old_body and new_body and "content.php" in url:
+        details = diff_content_api(old_body, new_body)
+        if details:
+            return [header, *details]
+
+    if old_body and new_body:
+        return [header, *diff_text_body(old_body, new_body, url)]
+
+    old_size = old_entry.get("size_bytes", "?")
+    return [f"{header} ({old_size} -> {new_resource.size_bytes} bytes)"]
+
+
+def _make_snapshot(url: str, status_code: int, content: bytes) -> ResourceSnapshot:
+    body = _decode_body(content) if _should_store_body(url, content) else None
+    return ResourceSnapshot(
+        url=url,
+        status_code=status_code,
+        sha256=hashlib.sha256(content).hexdigest(),
+        size_bytes=len(content),
+        body=body,
+    )
+
+
 def _fetch_resource(session: requests.Session, url: str) -> tuple[ResourceSnapshot, bytes]:
     response = session.get(
         url,
@@ -119,13 +290,7 @@ def _fetch_resource(session: requests.Session, url: str) -> tuple[ResourceSnapsh
         headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
     )
     content = response.content
-    snapshot = ResourceSnapshot(
-        url=url,
-        status_code=response.status_code,
-        sha256=hashlib.sha256(content).hexdigest(),
-        size_bytes=len(content),
-    )
-    return snapshot, content
+    return _make_snapshot(url, response.status_code, content), content
 
 
 def collect_snapshot(session: requests.Session, page_url: str) -> PageSnapshot:
@@ -137,12 +302,7 @@ def collect_snapshot(session: requests.Session, page_url: str) -> PageSnapshot:
     )
     page_response.raise_for_status()
     page_content = page_response.content
-    page = ResourceSnapshot(
-        url=page_url,
-        status_code=page_response.status_code,
-        sha256=hashlib.sha256(page_content).hexdigest(),
-        size_bytes=len(page_content),
-    )
+    page = _make_snapshot(page_url, page_response.status_code, page_content)
 
     parser = AssetLinkParser(page_url)
     parser.feed(page_response.text)
@@ -182,11 +342,17 @@ def load_state(path: Path) -> dict | None:
 
 
 def save_state(path: Path, snapshot: PageSnapshot) -> None:
+    resources = []
+    for resource in snapshot.resources:
+        entry = asdict(resource)
+        if entry.get("body") is None:
+            entry.pop("body", None)
+        resources.append(entry)
     payload = {
         "checked_at": snapshot.checked_at,
         "page_url": snapshot.page_url,
         "combined_hash": snapshot.combined_hash,
-        "resources": [asdict(resource) for resource in snapshot.resources],
+        "resources": resources,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -197,18 +363,10 @@ def _resource_changes(previous: dict, current: PageSnapshot) -> list[str]:
     changes: list[str] = []
 
     for resource in current.resources:
-        old = previous_by_url.get(resource.url)
-        if old is None:
-            changes.append(f"added: {resource.url} ({resource.size_bytes} bytes)")
-        elif old.get("sha256") != resource.sha256:
-            old_size = old.get("size_bytes", "?")
-            changes.append(
-                f"changed: {resource.url} "
-                f"({old_size} -> {resource.size_bytes} bytes)"
-            )
+        changes.extend(diff_resource(resource.url, previous_by_url.get(resource.url), resource))
 
     current_urls = {resource.url for resource in current.resources}
-    for url, old in previous_by_url.items():
+    for url in previous_by_url:
         if url not in current_urls:
             changes.append(f"removed: {url}")
 
@@ -221,12 +379,10 @@ def build_change_message(previous: dict, current: PageSnapshot) -> str:
         "Page change detected",
         f"URL: {current.page_url}",
         f"Checked at: {current.checked_at}",
-        f"Previous hash: {previous.get('combined_hash', 'unknown')}",
-        f"Current hash: {current.combined_hash}",
         "",
-        "Changed resources:",
+        "Changes:",
     ]
-    lines.extend(f"- {change}" for change in changes)
+    lines.extend(changes)
     return "\n".join(lines)
 
 
