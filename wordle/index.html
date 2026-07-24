@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wordle — Unlimited</title>
+  <meta name="description" content="Play Wordle with unlimited games. Guess the 5-letter word in six tries.">
+  <base href="/wordle/">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Clear+Sans:wght@400;700&family=Libre+Franklin:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <h1 class="title">WORDLE</h1>
+      <p class="subtitle">Unlimited plays</p>
+    </header>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <main class="board-wrap">
+      <div id="board" class="board" aria-label="Game board"></div>
+    </main>
+
+    <div id="result" class="result hidden">
+      <p id="result-text"></p>
+      <button id="play-again" type="button" class="btn">Play again</button>
+    </div>
+
+    <div id="keyboard" class="keyboard" aria-label="On-screen keyboard"></div>
+
+    <footer class="footer">
+      <p>Guess the word in 6 tries. Green = correct spot, yellow = wrong spot, gray = not in word.</p>
+    </footer>
+  </div>
+
+  <script src="js/words.js"></script>
+  <script src="js/game.js"></script>
+</body>
+</html>

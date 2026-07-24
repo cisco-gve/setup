@@ -1,0 +1,51 @@
+name: Deploy Wordle
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "wordle/**"
+      - ".github/workflows/deploy-wordle.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate deploy secrets
+        run: |
+          test -n "${{ secrets.SSH_HOST }}" || (echo "Missing SSH_HOST secret" && exit 1)
+          test -n "${{ secrets.SSH_USER }}" || (echo "Missing SSH_USER secret" && exit 1)
+          test -n "${{ secrets.SSH_PRIVATE_KEY }}" || (echo "Missing SSH_PRIVATE_KEY secret" && exit 1)
+          test -n "${{ secrets.SSH_DEPLOY_PATH }}" || (echo "Missing SSH_DEPLOY_PATH secret" && exit 1)
+
+      - name: Prepare SSH key
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Deploy wordle files
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_DEPLOY_PATH: ${{ secrets.SSH_DEPLOY_PATH }}
+        run: |
+          REMOTE="${SSH_USER}@${SSH_HOST}:${SSH_DEPLOY_PATH}/wordle/"
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no "${SSH_USER}@${SSH_HOST}" \
+            "mkdir -p '${SSH_DEPLOY_PATH}/wordle'"
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no" \
+            wordle/ "${REMOTE}"
+
+      - name: Verify deployment
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          code=$(curl -sS -o /dev/null -w "%{http_code}" "http://${SSH_HOST}/wordle/")
+          echo "HTTP status for /wordle/: ${code}"
+          test "${code}" = "200" || test "${code}" = "301"
